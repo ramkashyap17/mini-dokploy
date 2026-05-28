@@ -1,0 +1,56 @@
+services:
+  traefik:
+    image: traefik:v2.11
+    command:
+      - --api.dashboard=false
+      - --providers.docker=true
+      - --providers.docker.swarmMode=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=mini-dokploy_mini-dokploy-net
+      - --entrypoints.web.address=:80
+    ports:
+      - "80:80"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - mini-dokploy-net
+    deploy:
+      placement:
+        constraints:
+          - node.role == manager
+
+  mini-dokploy:
+    image: mini-dokploy:local
+    environment:
+      DATABASE_PATH: /data/mini-dokploy.db
+      TRAEFIK_NETWORK: mini-dokploy-net
+      STACK_NAME: mini-dokploy
+      SSLIP_HOST: 127.0.0.1.sslip.io
+      BUILD_DIR: /tmp/mini-dokploy-builds
+      NODE_ENV: production
+      PORT: "3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - mini-dokploy-data:/data
+      - build-cache:/tmp/mini-dokploy-builds
+    networks:
+      - mini-dokploy-net
+    deploy:
+      placement:
+        constraints:
+          - node.role == manager
+      labels:
+        - traefik.enable=true
+        - traefik.http.routers.mini-dokploy.rule=Host(`dokploy.127.0.0.1.sslip.io`)
+        - traefik.http.routers.mini-dokploy.entrypoints=web
+        - traefik.http.services.mini-dokploy.loadbalancer.server.port=3000
+      replicas: 1
+
+networks:
+  mini-dokploy-net:
+    driver: overlay
+    attachable: true
+
+volumes:
+  mini-dokploy-data:
+  build-cache:
