@@ -1,5 +1,6 @@
 import { config } from "../config";
 import { sanitizeSlug } from "../slug";
+import { sanitizeCustomTraefikLabels } from "./custom-labels";
 
 export function buildTraefikLabels(
   slug: string,
@@ -17,8 +18,9 @@ export function buildTraefikLabels(
     [`traefik.http.services.${routerName}.loadbalancer.server.port`]: String(port),
   };
 
-  if (customLabels) {
-    for (const [key, value] of Object.entries(customLabels)) {
+  const extra = sanitizeCustomTraefikLabels(slug, customLabels);
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
       labels[key] = value;
     }
   }

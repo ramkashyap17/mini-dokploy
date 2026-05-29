@@ -73,11 +73,19 @@ export const deploymentsRouter = router({
           message: "Invalid Git repository URL.",
         });
       }
-      const id = await createDeployment(ctx.user.id, {
-        ...input,
-        gitUrl: normalized,
-      });
-      return { id };
+      try {
+        const id = await createDeployment(ctx.user.id, {
+          ...input,
+          gitUrl: normalized,
+        });
+        return { id };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (/custom label|traefik\./i.test(message)) {
+          throw new TRPCError({ code: "BAD_REQUEST", message });
+        }
+        throw err;
+      }
     }),
 
   redeploy: protectedProcedure

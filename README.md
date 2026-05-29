@@ -2,7 +2,7 @@
 
 A minimal PaaS-style control plane: provide a Git URL, Dockerfile path, and container port; Mini-Dokploy clones the repo, builds an image, runs it as a **Docker Swarm service**, and exposes it through **Traefik** on a generated `sslip.io` subdomain.
 
-**Stack:** TypeScript · Next.js (Pages Router) · tRPC · SQLite · Drizzle · Docker Swarm services · Traefik (Docker/Swarm labels)
+**Stack:** TypeScript · Next.js (Pages Router) · tRPC · SQLite · Drizzle · Better Auth · Docker Swarm services · Traefik (Docker/Swarm labels)
 
 ## Quick start (one command)
 
@@ -31,15 +31,15 @@ npm run stack:down
 
 ### Try a deployment
 
-Push `examples/demo-app` to a Git host, or use any public repo with a Dockerfile.
+Use **Starter templates** on the deployments page (whoami, demo-app, etc.) or push `examples/demo-app` to a Git host.
 
 Example values:
 
 | Field | Example |
 |-------|---------|
-| Git repo URL | `https://github.com/you/mini-dokploy-demo.git` |
+| Git repo URL | `https://github.com/traefik/whoami.git` |
 | Dockerfile path | `Dockerfile` |
-| Exposed port | `3000` |
+| Exposed port | `80` |
 
 After deploy succeeds, open the generated URL (`http://app-<id>.127.0.0.1.sslip.io`).
 
@@ -53,9 +53,17 @@ npm run db:migrate
 npm run dev
 ```
 
-Open http://localhost:3000 — you will be asked to **sign up** or **sign in** (email + password via [Better Auth](https://www.better-auth.com/docs/installation)). Each user only sees and manages their own deployments.
+Open http://localhost:3000 — sign up or sign in (email + password). Each user only sees their own deployments.
 
 You still need Docker socket access and Swarm for deploy actions to work.
+
+### Tests
+
+```bash
+npm test
+```
+
+Unit tests cover Git URL normalization, Dockerfile heuristics, and Traefik custom-label validation.
 
 ### Auth & multi-tenancy
 
@@ -69,8 +77,10 @@ You still need Docker socket access and Swarm for deploy actions to work.
 ```mermaid
 flowchart LR
   UI[Next.js UI] --> tRPC[tRPC API]
+  tRPC --> Auth[Better Auth]
   tRPC --> DB[(SQLite)]
-  tRPC --> Deploy[Deploy worker]
+  tRPC --> Queue[Deploy queue]
+  Queue --> Deploy[Deploy worker]
   Deploy --> Git[git clone]
   Deploy --> Build[docker build]
   Deploy --> Svc[docker service create]
@@ -78,6 +88,8 @@ flowchart LR
   Traefik[Traefik] --> Swarm
   Browser --> Traefik
   Traefik --> UserApp[User containers]
+  UI --> WS[WebSocket logs]
+  WS --> Deploy
 ```
 
 | Component | Role |
@@ -85,10 +97,24 @@ flowchart LR
 | **Next.js + tRPC** | UI and API for create / list / redeploy / remove (auth-protected) |
 | **Better Auth** | Email/password sign-up and sessions |
 | **SQLite + Drizzle** | Users, sessions, and deployment metadata |
-| **Deploy worker** | Async pipeline: clone → build → create Swarm service |
-| **Docker Swarm services** | Orchestration for Mini-Dokploy and each user app (not `docker run`, not per-app Compose files) |
+| **Deploy queue** | Limits concurrent builds per user and globally; dedupes jobs; optional timeout |
+| **Deploy worker** | Pipeline: clone → build → create Swarm service |
+| **Docker Swarm services** | Orchestration for Mini-Dokploy and each user app |
 | **Traefik** | HTTP routing via service labels; `*.127.0.0.1.sslip.io` |
 | **WebSocket** | Live build/deploy logs (`/api/logs?deploymentId=…`) |
+
+### Deploy queue
+
+Deploy and start jobs are queued instead of unbounded `void runDeploy()`:
+
+- **Global concurrency** — `DEPLOY_MAX_CONCURRENT` (default `2`)
+- **Per-user concurrency** — `DEPLOY_MAX_CONCURRENT_PER_USER` (default `1`)
+- **Timeout** — `DEPLOY_TIMEOUT_MS` (default 45 minutes); superseded jobs stop updating status
+- **Deduping** — the same deployment is not queued twice while pending or running
+
+### Build / deploy logs (in-memory)
+
+Log lines are stored **in the Node.js process memory** (ring buffer per deployment, not SQLite). They are broadcast over WebSocket and returned by `deployments.getLogs`. **Logs are lost when the control plane restarts** — suitable for demos, not long-term audit history.
 
 ### Routing labels
 
@@ -97,14 +123,15 @@ For each deployment with slug `app-abc123`, Traefik receives labels like:
 - `traefik.http.routers.md-app-abc123.rule=Host(\`app-abc123.127.0.0.1.sslip.io\`)`
 - `traefik.http.services.md-app-abc123.loadbalancer.server.port=<exposed port>`
 
-Optional custom labels from the UI are merged on top.
+**Custom labels** from the UI must use keys starting with `traefik.` only. You cannot override `traefik.enable` or this deployment’s router/service routing labels (host rule, entrypoints, load balancer port). Extra middleware or router options are allowed when they use other `traefik.*` keys.
 
 ### File layout
 
 ```
-src/server/     API, DB, Docker, deploy pipeline
-src/pages/      Next.js pages + tRPC handler
-src/components/ UI
+src/server/          API, DB, Docker, deploy pipeline, deploy queue
+src/pages/           Next.js pages + tRPC handler
+src/components/      UI (DeployForm, DeployList, StarterTemplates)
+src/data/template.json   Starter template definitions
 docker-compose.yml   Swarm stack (Traefik + Mini-Dokploy)
 scripts/up.sh        One-command bootstrap
 ```
@@ -113,21 +140,23 @@ scripts/up.sh        One-command bootstrap
 
 | Decision | Tradeoff |
 |----------|----------|
-| Docker Swarm services | Fits “Docker services” requirement; needs Swarm mode; simpler than Kubernetes, less common than raw Compose on a single host |
-| In-container builds | Mini-Dokploy mounts `docker.sock`, packs a `.dockerignore`-aware context tar (outside the clone dir), and builds via **dockerode** → Engine **`POST /build`**. Swarm lifecycle (create/scale/remove) still uses the same socket/library. |
-| Build: Engine API vs `docker buildx` | **`docker build` / `docker buildx build` (CLI)** use BuildKit by default on modern Docker (what you get on the host). **`POST /build` via dockerode** without the full BuildKit session protocol often hits the **legacy builder** (`Step N/M` logs, `RUN --mount` fails). BuildKit **does** have APIs (`/build?version=2` + session, or buildkitd gRPC), but dockerode’s `version: "2"` path is incomplete (gzip context upload → `unpigz: corrupted`). **We could use the CLI instead** — same socket, no architectural blocker — but the image is `node:alpine` without a `docker`/`buildx` binary today; that would mean installing the client, subprocess + log parsing, while keeping dockerode for Swarm. |
-| SQLite | Easy single-node state; not HA — would move to Postgres for multi-instance control planes |
-| Async fire-and-forget deploy | UI polls status; no job queue — would add Redis + workers for retries and concurrency limits |
-| sslip.io | Zero DNS setup locally; not suitable for production custom domains without ACME + real DNS |
-| Shallow clone + `docker build` only | Works for self-contained Dockerfiles (install deps, copy source, run). **Does not** ship pre-build steps or CI artifacts — repos whose Dockerfile expects files such as `dist/` from a prior compile (e.g. [hashicorp/http-echo](https://github.com/hashicorp/http-echo)) will fail unless those files exist in Git. Mini-Dokploy does not require a `dist` folder; that requirement comes from individual Dockerfiles. Prefer repos like [traefik/whoami](https://github.com/traefik/whoami) or `examples/demo-app` for smoke tests. |
+| Docker Swarm services | Fits “Docker services” requirement; needs Swarm mode |
+| In-container builds | Mounts `docker.sock`, packs `.dockerignore`-aware context tar, builds via dockerode → Engine `POST /build` |
+| Build: Engine API vs `docker buildx` | Legacy builder via dockerode may fail on `RUN --mount=`; use whoami/demo-app for smoke tests, or add `docker buildx build` CLI |
+| SQLite | Easy single-node state; not HA |
+| In-memory logs | Fast for live UI; lost on restart — would persist to DB or object storage |
+| Deploy queue (in-process) | Concurrency limits without Redis; not durable across restarts — would use Redis + workers for production |
+| sslip.io | Zero DNS setup locally; not for production custom domains without real DNS + ACME |
+| Shallow clone + docker build only | Repos needing pre-built `dist/` in Git may fail unless the Dockerfile builds from source |
 
 **Next steps:**
 
-- **`docker buildx build` for image builds** — full BuildKit (`RUN --mount=`, modern syntax) without broken API `version=2`
-- Per-tenant namespaces / network isolation
-- Build cache and image registry (GHCR/ECR) instead of local-only tags
+- **`docker buildx build` for image builds** — full BuildKit (`RUN --mount=`, modern syntax)
+- Authenticate WebSocket log streams (session or signed token)
+- Persist deploy logs and job history
+- Per-tenant network isolation
+- Build cache and image registry (GHCR/ECR)
 - HTTPS via Traefik + Let's Encrypt for real domains
-- Health checks and automatic rollback on failed deploys
 
 ## How AI tools were used
 

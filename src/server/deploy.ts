@@ -19,6 +19,12 @@ import {
 } from "./docker/service";
 import { log } from "./logs";
 import { requireDeploymentForUser } from "./deployments";
+import {
+  DeployCancelledError,
+  assertDeploymentActive,
+  deployQueue,
+} from "./deploy-queue";
+import { sanitizeCustomTraefikLabels } from "./docker/custom-labels";
 
 function parseCustomLabels(raw: string | null): Record<string, string> | undefined {
   if (!raw) return undefined;
@@ -30,7 +36,11 @@ function parseCustomLabels(raw: string | null): Record<string, string> | undefin
   }
 }
 
-export async function runDeploy(deploymentId: string, redeploy = false) {
+export async function runDeploy(
+  deploymentId: string,
+  redeploy = false,
+  token?: symbol
+) {
   const [row] = await db
     .select()
     .from(deployments)
@@ -44,6 +54,8 @@ export async function runDeploy(deploymentId: string, redeploy = false) {
   const imageTag = dockerImageRef(row.slug);
 
   try {
+    if (token) assertDeploymentActive(deploymentId, token);
+
     await db
       .update(deployments)
       .set({ status: "building", errorMessage: null, updatedAt: new Date() })
@@ -66,6 +78,8 @@ export async function runDeploy(deploymentId: string, redeploy = false) {
       row.dockerfilePath,
       imageTag
     );
+
+    if (token) assertDeploymentActive(deploymentId, token);
 
     let effectivePort = row.port;
     if (exposePorts.length === 1 && exposePorts[0] !== row.port) {
@@ -108,6 +122,8 @@ export async function runDeploy(deploymentId: string, redeploy = false) {
       .set({ status: "deploying", imageTag: builtTag, updatedAt: new Date() })
       .where(eq(deployments.id, deploymentId));
 
+    if (token) assertDeploymentActive(deploymentId, token);
+
     // Ensure no leftover Swarm service for this slug (redeploy / failed prior attempt)
     await removeUserService(deploymentId, row.slug);
     await waitForServiceGone(deploymentId, row.slug);
@@ -133,6 +149,8 @@ export async function runDeploy(deploymentId: string, redeploy = false) {
       throw readyErr;
     }
 
+    if (token) assertDeploymentActive(deploymentId, token);
+
     await db
       .update(deployments)
       .set({
@@ -145,6 +163,7 @@ export async function runDeploy(deploymentId: string, redeploy = false) {
 
     log(deploymentId, `Live at http://${deploymentSubdomain(row.slug)}`);
   } catch (err) {
+    if (err instanceof DeployCancelledError) return;
     const message = err instanceof Error ? err.message : String(err);
     log(deploymentId, `Failed: ${message}`);
     await db
@@ -166,6 +185,7 @@ export async function createDeployment(
   const id = deploymentRowId();
   const slug = newDeploymentSlug();
   const subdomain = deploymentSubdomain(slug);
+  const customLabels = sanitizeCustomTraefikLabels(slug, input.customLabels);
 
   await db.insert(deployments).values({
     id,
@@ -175,15 +195,13 @@ export async function createDeployment(
     dockerfilePath: input.dockerfilePath,
     port: input.port,
     subdomain,
-    customLabels: input.customLabels
-      ? JSON.stringify(input.customLabels)
-      : null,
+    customLabels: customLabels ? JSON.stringify(customLabels) : null,
     status: "pending",
     createdAt: new Date(),
     updatedAt: new Date(),
   });
 
-  void runDeploy(id);
+  deployQueue.scheduleDeploy(id, userId);
   return id;
 }
 
@@ -195,7 +213,7 @@ export async function redeployDeployment(id: string, userId: string) {
     .update(deployments)
     .set({ status: "pending", updatedAt: new Date() })
     .where(eq(deployments.id, id));
-  void runDeploy(id, true);
+  deployQueue.scheduleDeploy(id, userId, true);
 }
 
 export async function removeDeployment(id: string, userId: string) {
@@ -248,10 +266,10 @@ export async function startDeployment(id: string, userId: string) {
     .set({ status: "deploying", errorMessage: null, updatedAt: new Date() })
     .where(eq(deployments.id, id));
 
-  void runStart(id);
+  deployQueue.scheduleStart(id, userId);
 }
 
-async function runStart(id: string) {
+export async function runStart(id: string, token?: symbol) {
   const [row] = await db
     .select()
     .from(deployments)
@@ -264,6 +282,8 @@ async function runStart(id: string) {
   log(id, "Starting deployment…");
 
   try {
+    if (token) assertDeploymentActive(id, token);
+
     let serviceId: string;
     try {
       serviceId = await scaleUserService(
@@ -284,6 +304,8 @@ async function runStart(id: string) {
 
     await waitForServiceReady(id, row.slug, row.port, serviceId, []);
 
+    if (token) assertDeploymentActive(id, token);
+
     await db
       .update(deployments)
       .set({
@@ -295,6 +317,7 @@ async function runStart(id: string) {
 
     log(id, `Live at http://${deploymentSubdomain(row.slug)}`);
   } catch (err) {
+    if (err instanceof DeployCancelledError) return;
     const message = err instanceof Error ? err.message : String(err);
     log(id, `Start failed: ${message}`);
     await db
