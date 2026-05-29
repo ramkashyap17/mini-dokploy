@@ -4,6 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if [[ -f .env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+fi
+
+if [[ -z "${BETTER_AUTH_SECRET:-}" ]]; then
+  echo "Error: BETTER_AUTH_SECRET is not set." >&2
+  echo "Copy .env.example to .env and set a secret: openssl rand -base64 32" >&2
+  exit 1
+fi
+
 echo "==> Initializing Docker Swarm (if needed)..."
 docker swarm init 2>/dev/null || true
 

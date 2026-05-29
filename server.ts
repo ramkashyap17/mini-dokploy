@@ -8,7 +8,8 @@ const hostname = process.env.HOSTNAME ?? "0.0.0.0";
 const port = Number(process.env.PORT ?? 3000);
 
 async function migrate() {
-  await import("./src/server/db/migrate");
+  const { migrate: runMigrate } = await import("./src/server/db/migrate");
+  await runMigrate();
 }
 
 const app = next({ dev, hostname, port });

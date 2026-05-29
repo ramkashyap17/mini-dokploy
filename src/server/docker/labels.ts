@@ -1,12 +1,14 @@
 import { config } from "../config";
+import { sanitizeSlug } from "../slug";
 
 export function buildTraefikLabels(
   slug: string,
   port: number,
   customLabels?: Record<string, string>
 ): Record<string, string> {
-  const host = `${slug}.${config.sslipHost}`;
-  const routerName = `md-${slug}`;
+  const safe = sanitizeSlug(slug);
+  const host = `${safe}.${config.sslipHost}`;
+  const routerName = `md-${safe}`;
 
   const labels: Record<string, string> = {
     "traefik.enable": "true",

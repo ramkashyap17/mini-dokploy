@@ -1,12 +1,20 @@
+FROM node:20-alpine AS deps
+WORKDIR /app
+
+RUN apk add --no-cache git python3 make g++
+
+COPY package.json package-lock.json* .npmrc ./
+RUN npm ci
+
 FROM node:20-alpine
 WORKDIR /app
 
 RUN apk add --no-cache git
 
-COPY package.json package-lock.json* ./
-RUN npm install
-
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json package-lock.json* .npmrc ./
 COPY . .
+
 RUN npm run build
 
 ENV NODE_ENV=production

@@ -23,6 +23,8 @@ services:
     image: mini-dokploy:local
     environment:
       DATABASE_PATH: /data/mini-dokploy.db
+      BETTER_AUTH_URL: http://dokploy.127.0.0.1.sslip.io
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
       TRAEFIK_NETWORK: mini-dokploy-net
       STACK_NAME: mini-dokploy
       SSLIP_HOST: 127.0.0.1.sslip.io

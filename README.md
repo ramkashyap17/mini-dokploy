@@ -9,8 +9,11 @@ A minimal PaaS-style control plane: provide a Git URL, Dockerfile path, and cont
 Requires [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine) with Swarm support.
 
 ```bash
+cp .env.example .env   # set BETTER_AUTH_SECRET (openssl rand -base64 32)
 npm run stack:up
 ```
+
+`stack:up` loads `.env` into the shell before `docker stack deploy` (Swarm does not read `.env` on its own).
 
 This will:
 
@@ -43,12 +46,23 @@ After deploy succeeds, open the generated URL (`http://app-<id>.127.0.0.1.sslip.
 ### Local development (without stack)
 
 ```bash
+cp .env.example .env
+# Set BETTER_AUTH_SECRET (openssl rand -base64 32)
 npm install
 npm run db:migrate
 npm run dev
 ```
 
-Open http://localhost:3000. You still need Docker socket access and Swarm for deploy actions to work.
+Open http://localhost:3000 — you will be asked to **sign up** or **sign in** (email + password via [Better Auth](https://www.better-auth.com/docs/installation)). Each user only sees and manages their own deployments.
+
+You still need Docker socket access and Swarm for deploy actions to work.
+
+### Auth & multi-tenancy
+
+- **Better Auth** with email/password on `/api/auth/*`
+- Sessions stored in the same SQLite database as deployments
+- Every deployment has a `user_id`; all tRPC deploy APIs require a signed-in session
+- Swarm service slugs remain globally unique (`app-…`); ownership is enforced in the control plane DB
 
 ## Architecture
 
@@ -68,8 +82,9 @@ flowchart LR
 
 | Component | Role |
 |-----------|------|
-| **Next.js + tRPC** | UI and API for create / list / redeploy / remove |
-| **SQLite + Drizzle** | Deployment metadata and status |
+| **Next.js + tRPC** | UI and API for create / list / redeploy / remove (auth-protected) |
+| **Better Auth** | Email/password sign-up and sessions |
+| **SQLite + Drizzle** | Users, sessions, and deployment metadata |
 | **Deploy worker** | Async pipeline: clone → build → create Swarm service |
 | **Docker Swarm services** | Orchestration for Mini-Dokploy and each user app (not `docker run`, not per-app Compose files) |
 | **Traefik** | HTTP routing via service labels; `*.127.0.0.1.sslip.io` |
@@ -99,14 +114,16 @@ scripts/up.sh        One-command bootstrap
 | Decision | Tradeoff |
 |----------|----------|
 | Docker Swarm services | Fits “Docker services” requirement; needs Swarm mode; simpler than Kubernetes, less common than raw Compose on a single host |
-| In-container builds | Mini-Dokploy mounts `docker.sock` and builds on the host daemon — simple but not isolated; production would use dedicated builders (BuildKit, remote runners) |
+| In-container builds | Mini-Dokploy mounts `docker.sock`, packs a `.dockerignore`-aware context tar (outside the clone dir), and builds via **dockerode** → Engine **`POST /build`**. Swarm lifecycle (create/scale/remove) still uses the same socket/library. |
+| Build: Engine API vs `docker buildx` | **`docker build` / `docker buildx build` (CLI)** use BuildKit by default on modern Docker (what you get on the host). **`POST /build` via dockerode** without the full BuildKit session protocol often hits the **legacy builder** (`Step N/M` logs, `RUN --mount` fails). BuildKit **does** have APIs (`/build?version=2` + session, or buildkitd gRPC), but dockerode’s `version: "2"` path is incomplete (gzip context upload → `unpigz: corrupted`). **We could use the CLI instead** — same socket, no architectural blocker — but the image is `node:alpine` without a `docker`/`buildx` binary today; that would mean installing the client, subprocess + log parsing, while keeping dockerode for Swarm. |
 | SQLite | Easy single-node state; not HA — would move to Postgres for multi-instance control planes |
 | Async fire-and-forget deploy | UI polls status; no job queue — would add Redis + workers for retries and concurrency limits |
 | sslip.io | Zero DNS setup locally; not suitable for production custom domains without ACME + real DNS |
+| Shallow clone + `docker build` only | Works for self-contained Dockerfiles (install deps, copy source, run). **Does not** ship pre-build steps or CI artifacts — repos whose Dockerfile expects files such as `dist/` from a prior compile (e.g. [hashicorp/http-echo](https://github.com/hashicorp/http-echo)) will fail unless those files exist in Git. Mini-Dokploy does not require a `dist` folder; that requirement comes from individual Dockerfiles. Prefer repos like [traefik/whoami](https://github.com/traefik/whoami) or `examples/demo-app` for smoke tests. |
 
 **Next steps:**
 
-- **BetterAuth** for multi-tenant auth (users own deployments)
+- **`docker buildx build` for image builds** — full BuildKit (`RUN --mount=`, modern syntax) without broken API `version=2`
 - Per-tenant namespaces / network isolation
 - Build cache and image registry (GHCR/ECR) instead of local-only tags
 - HTTPS via Traefik + Let's Encrypt for real domains
